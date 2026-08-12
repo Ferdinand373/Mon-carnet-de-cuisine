@@ -19,6 +19,7 @@
   let photoQueue = [];
   let activePhotoLoads = 0;
   let photoGeneration = 0;
+  let recipeCount = null;
 
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
@@ -56,8 +57,8 @@
 
   function singularToken(token = '') {
     if (token.length <= 3) return token;
-    if (token.endsWith('aux') && token.length > 5) return `${token.slice(0, -3)}al`;
     if (token.endsWith('eaux') && token.length > 6) return token.slice(0, -1);
+    if (token.endsWith('aux') && token.length > 5) return `${token.slice(0, -3)}al`;
     if (/[sx]$/.test(token)) return token.slice(0, -1);
     return token;
   }
@@ -65,6 +66,17 @@
   function editDistanceAtMostOne(a, b) {
     if (a === b) return true;
     if (Math.abs(a.length - b.length) > 1) return false;
+
+    if (a.length === b.length) {
+      const differences = [];
+      for (let index = 0; index < a.length; index += 1) {
+        if (a[index] !== b[index]) differences.push(index);
+        if (differences.length > 2) return false;
+      }
+      if (differences.length <= 1) return true;
+      const [first, second] = differences;
+      return second === first + 1 && a[first] === b[second] && a[second] === b[first];
+    }
 
     let i = 0;
     let j = 0;
@@ -96,7 +108,7 @@
     if (!queryToken || !candidateToken) return false;
     if (queryToken === candidateToken) return true;
     if (singularToken(queryToken) === singularToken(candidateToken)) return true;
-    if (queryToken.length >= 3 && candidateToken.startsWith(queryToken)) return true;
+    if (queryToken.length >= 2 && candidateToken.startsWith(queryToken)) return true;
 
     if (
       candidateToken.length >= 3 &&
@@ -105,8 +117,8 @@
     ) return true;
 
     if (
-      queryToken.length >= 5 &&
-      candidateToken.length >= 5 &&
+      queryToken.length >= 4 &&
+      candidateToken.length >= 4 &&
       editDistanceAtMostOne(queryToken, candidateToken)
     ) return true;
 
@@ -266,6 +278,21 @@
   function readRecipeIndex() {
     if (recipeIndexPromise) return recipeIndexPromise;
 
+    const provider = window.__monCarnetRecipeProvider;
+    if (provider?.list) {
+      recipeIndexPromise = Promise.resolve(provider.list())
+        .then(rows => buildIndexInSmallBatches(Array.isArray(rows) ? rows : []))
+        .then(index => {
+          recipeCount = index.length;
+          return index;
+        })
+        .catch(error => {
+          recipeIndexPromise = null;
+          throw error;
+        });
+      return recipeIndexPromise;
+    }
+
     recipeIndexPromise = new Promise((resolve, reject) => {
       if (!('indexedDB' in window)) {
         reject(new Error('IndexedDB indisponible'));
@@ -287,6 +314,7 @@
             const cursor = event.target.result;
 
             if (!cursor) {
+              recipeCount = index.length;
               resolve(index);
               return;
             }
@@ -315,6 +343,18 @@
     });
 
     return recipeIndexPromise;
+  }
+
+  function primeRecipeCount() {
+    readRecipeIndex()
+      .then(index => {
+        recipeCount = index.length;
+        const search = $('#recipeSearch');
+        if (search && !search.value.trim() && !Object.values(currentFilters()).some(value => value !== 'all' && value !== false)) {
+          showSearchPrompt();
+        }
+      })
+      .catch(error => console.warn('Comptage des recettes indisponible', error));
   }
 
   function fieldMatches(token, field) {
@@ -425,6 +465,9 @@
   }
 
   async function readRecipePhoto(recipeId) {
+    const provided = window.__monCarnetRecipeProvider?.photo?.(recipeId);
+    if (provided) return provided;
+
     const database = await openPhotoDb();
 
     return new Promise((resolve, reject) => {
@@ -549,9 +592,17 @@
     });
   }
 
-  function showSearchPrompt(message = 'Tapez au moins 2 lettres pour rechercher dans les 270 recettes.') {
+  function recipeCountLabel() {
+    return `${recipeCount} recette${recipeCount === 1 ? '' : 's'}`;
+  }
+
+  function showSearchPrompt(message = '') {
+    renderTicket += 1;
     const status = ensureStatusElement();
-    if (status) status.textContent = message;
+    const prompt = message || (Number.isInteger(recipeCount)
+      ? `Tapez au moins 2 lettres pour rechercher dans mes ${recipeCountLabel()}.`
+      : 'Tapez au moins 2 lettres pour rechercher dans mes recettes.');
+    if (status) status.textContent = prompt;
 
     writeGrid(
       '<div class="empty-state" style="grid-column:1/-1">' +
@@ -601,14 +652,20 @@
     const rawQuery = search.value.trim();
     const status = ensureStatusElement();
 
-    if (!rawQuery) {
+    const normalizedQuery = searchableText(rawQuery);
+    const filters = currentFilters();
+    const hasActiveFilter = filters.category !== 'all'
+      || filters.device !== 'all'
+      || filters.season !== 'all'
+      || filters.moment !== 'all'
+      || filters.favoriteOnly;
+
+    if (!rawQuery && !hasActiveFilter) {
       showSearchPrompt();
       return;
     }
 
-    const normalizedQuery = searchableText(rawQuery);
-
-    if (normalizedQuery.length < MIN_QUERY_LENGTH) {
+    if (rawQuery && normalizedQuery.length < MIN_QUERY_LENGTH) {
       showSearchPrompt('Tapez encore une lettre pour lancer la recherche.');
       return;
     }
@@ -621,14 +678,13 @@
       if (ticket !== renderTicket) return;
 
       const queryTokens = tokenize(rawQuery);
-      const filters = currentFilters();
 
       const ranked = index
         .map(entry => ({
           entry,
           ...recipeScore(entry, queryTokens, normalizedQuery)
         }))
-        .filter(item => item.matched)
+        .filter(item => !rawQuery || item.matched)
         .filter(({ entry }) => filters.category === 'all' || entry.category === filters.category)
         .filter(({ entry }) => filters.device === 'all' || entry.canonicalDevice === filters.device)
         .filter(({ entry }) => filters.season === 'all' || entry.season === filters.season)
@@ -667,6 +723,7 @@
   }
 
   function scheduleSearch() {
+    renderTicket += 1;
     window.clearTimeout(inputTimer);
     inputTimer = window.setTimeout(renderEnhancedSearch, INPUT_DELAY_MS);
   }
@@ -728,11 +785,7 @@
 
     const search = $('#recipeSearch');
 
-    if (!search?.value.trim()) {
-      showSearchPrompt();
-    } else {
-      scheduleSearch();
-    }
+    scheduleSearch();
 
     window.setTimeout(() => {
       if (!search) return;
@@ -747,9 +800,7 @@
 
     showRecipesViewFast();
 
-    const query = $('#recipeSearch')?.value?.trim() || '';
-    if (query) scheduleSearch();
-    else showSearchPrompt();
+    scheduleSearch();
   }
 
   function captureNavigation() {
@@ -789,13 +840,6 @@
       event.stopImmediatePropagation();
       window.clearTimeout(inputTimer);
 
-      const query = search.value.trim();
-
-      if (!query) {
-        showSearchPrompt();
-        return;
-      }
-
       scheduleSearch();
     }, true);
   }
@@ -821,9 +865,7 @@
         event.stopImmediatePropagation();
         activateChip(rowSelector, chip);
 
-        const query = $('#recipeSearch')?.value?.trim() || '';
-        if (query) scheduleSearch();
-        else showSearchPrompt();
+        scheduleSearch();
       }, true);
     });
 
@@ -839,9 +881,7 @@
         favorite.setAttribute('aria-pressed', String(active));
         favorite.textContent = active ? '♥ Favorites seulement' : '♡ Favorites seulement';
 
-        const query = $('#recipeSearch')?.value?.trim() || '';
-        if (query) scheduleSearch();
-        else showSearchPrompt();
+        scheduleSearch();
       }, true);
     }
 
@@ -889,9 +929,7 @@
   function prewarmSearchIndex() {
     window.setTimeout(() => {
       scheduleIdle(() => {
-        readRecipeIndex().catch(error => {
-          console.warn('Préparation de la recherche différée', error);
-        });
+        primeRecipeCount();
       });
     }, 900);
   }
@@ -1034,10 +1072,6 @@
   function start() {
     injectCompactPresentation();
 
-    const versionLabel = document.querySelector('.brand small');
-    if (versionLabel) versionLabel.textContent = 'VERSION · V2.4';
-    document.title = 'Mon carnet de cuisine — V2.4';
-
     const search = $('#recipeSearch');
     const grid = $('#recipeGrid');
 
@@ -1058,11 +1092,21 @@
     window.__monCarnetEnhancedSearch = {
       render: renderEnhancedSearch,
       resetIndex: () => {
+        renderTicket += 1;
         recipeIndexPromise = null;
+        recipeCount = null;
         prewarmSearchIndex();
       },
-      version: '2.4-presentation'
+      version: '2.4.9'
     };
+
+    window.addEventListener('mon-carnet:recipes-changed', () => {
+      renderTicket += 1;
+      recipeIndexPromise = null;
+      recipeCount = null;
+      if ($('#view-recipes')?.classList.contains('active')) scheduleSearch();
+      else prewarmSearchIndex();
+    });
   }
 
   if (document.readyState === 'loading') {
